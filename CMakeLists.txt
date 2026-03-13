@@ -99,6 +99,7 @@ set(source_files
     model/nr-component-carrier.cc
     model/nr-control-messages.cc
     model/nr-csi-rs-filter.cc
+    model/nr-device-registry.cc
     model/nr-eesm-cc-t1.cc
     model/nr-eesm-cc-t2.cc
     model/nr-eesm-cc.cc
@@ -291,6 +292,7 @@ set(header_files
     model/nr-component-carrier.h
     model/nr-control-messages.h
     model/nr-csi-rs-filter.h
+    model/nr-device-registry.h
     model/nr-eesm-cc-t1.h
     model/nr-eesm-cc-t2.h
     model/nr-eesm-cc.h
@@ -515,13 +517,13 @@ set(test_sources
     test/ul-scheduling-test.cc
     utils/traffic-generators/test/traffic-generator-test.cc
     test/nr-test-hexagonal-grid-scenario-helper.cc
+    test/nr-test-ue-measurements.cc
+    test/nr-test-radio-link-failure.cc
+    test/nr-test-cell-selection.cc
     # cmake-format: off
     # todo:
-    # test/nr-test-x2-handover.cc               \
-    # test/nr-test-x2-handover-measures.cc       \
-    # test/nr-test-ue-measurements.cc             \ <= works but needs to be updated to reflect NR measurements
-    # test/nr-test-cell-selection.cc               \
-    # test/nr-test-radio-link-failure.cc            \
+    # test/nr-test-x2-handover.cc                  \
+    # test/nr-test-x2-handover-measures.cc          \
     # test/nr-test-lte-handover-delay.cc             | requires handover
     # test/nr-test-lte-handover-failure.cc          /
     # test/nr-test-lte-handover-target.cc          /

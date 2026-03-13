@@ -407,12 +407,6 @@ NrGnbMac::GetTypeId()
             .SetParent<Object>()
             .AddConstructor<NrGnbMac>()
             .AddAttribute(
-                "NumRbPerRbg",
-                "Number of resource blocks per resource block group.",
-                UintegerValue(1),
-                MakeUintegerAccessor(&NrGnbMac::SetNumRbPerRbg, &NrGnbMac::GetNumRbPerRbg),
-                MakeUintegerChecker<uint32_t>())
-            .AddAttribute(
                 "NumHarqProcess",
                 "Number of concurrent stop-and-wait Hybrid ARQ processes per user",
                 UintegerValue(16),
@@ -526,7 +520,7 @@ NrGnbMac::SetConnEstFailCount(uint8_t connEstFailCount)
 void
 NrGnbMac::SetNumRbPerRbg(uint32_t rbgSize)
 {
-    NS_ABORT_MSG_IF(m_numRbPerRbg != -1, "This attribute can not be reconfigured");
+    NS_ABORT_MSG_IF(m_numRbPerRbg != 0, "This attribute can not be reconfigured");
     m_numRbPerRbg = rbgSize;
 }
 
@@ -630,6 +624,14 @@ NrGnbMac::DoSlotDlIndication(const SfnSf& sfnSf, LteNrTddSlotType type)
     {
         NrMacSchedSapProvider::SchedDlCqiInfoReqParameters dlCqiInfoReq;
         dlCqiInfoReq.m_sfnsf = sfnSf;
+
+        // todo: find better way to clear pending CQI removed after user is removed from cell
+        std::erase_if(m_dlCqiReceived, [this](auto& dlCqiInfo) {
+            const auto disconnected = m_rlcAttached.find(dlCqiInfo.m_rnti) == m_rlcAttached.end();
+            NS_LOG_INFO("Removed stale CQI feedback of RNTI "
+                        << dlCqiInfo.m_rnti << "? " << (disconnected ? "Yes" : "No") << ".");
+            return disconnected;
+        });
 
         dlCqiInfoReq.m_cqiList.insert(dlCqiInfoReq.m_cqiList.begin(),
                                       m_dlCqiReceived.begin(),
@@ -906,7 +908,12 @@ NrGnbMac::DoReceivePhyPdu(Ptr<Packet> p)
     uint16_t rnti = tag.GetRnti();
     auto rntiIt = m_rlcAttached.find(rnti);
 
-    NS_ASSERT_MSG(rntiIt != m_rlcAttached.end(), "could not find RNTI" << rnti);
+    if (rntiIt == m_rlcAttached.end())
+    {
+        NS_LOG_DEBUG("Could not find RNTI: " << rnti
+                                             << ", probably a buffered PDU of disconnected UE");
+        return;
+    }
 
     // Try to peek whatever header; in the first byte there will be the LC ID.
     NrMacHeaderFsUl header;
@@ -1349,7 +1356,18 @@ NrGnbMac::DoConfigureMac(uint16_t ulBandwidth, uint16_t dlBandwidth)
 
     // The bandwidth arrived in Hz. We need to know it in number of RB, and then
     // consider how many RB are inside a single RBG.
-    uint16_t bw_in_rbg = m_phySapProvider->GetRbNum() / GetNumRbPerRbg();
+    uint16_t bw_in_rb = m_phySapProvider->GetRbNum();
+    uint8_t numRbsPerRbg = GetNumRbPerRbg();
+    if (numRbsPerRbg == 0)
+    {
+        SetNumRbPerRbg(nr::NumRbsPerRbg(bw_in_rb));
+        numRbsPerRbg = GetNumRbPerRbg();
+    }
+    // todo: Account for last RBG with less than numRbsPerRbg.
+    // uint16_t bw_in_rbg = (bw_in_rb + numRbsPerRbg - 1) / numRbsPerRbg;
+    // We cannot do that now because we do not handle bandwidths that are not aligned with the RBG
+    // size elsewhere in the code. So we end up discarding the last RBs here.
+    uint16_t bw_in_rbg = bw_in_rb / numRbsPerRbg;
     m_bandwidthInRbg = bw_in_rbg;
 
     NS_LOG_DEBUG("Mac configured. Attributes:"
@@ -1478,6 +1496,8 @@ NrGnbMac::DoRemoveUe(uint16_t rnti)
     m_macCschedSapProvider->CschedUeReleaseReq(params);
     m_miDlHarqProcessesPackets.erase(rnti);
     m_rlcAttached.erase(rnti);
+    std::erase_if(m_ulCeReceived,
+                  [rnti](auto& macCeElement) { return macCeElement.m_rnti == rnti; });
 
     // remove unprocessed preamble received for RACH during handover
     auto jt = m_allocatedNcRaPreambleMap.begin();
@@ -1503,7 +1523,6 @@ void
 NrGnbMac::DoAddLc(NrGnbCmacSapProvider::LcInfo lcinfo, NrMacSapUser* msu)
 {
     NS_LOG_FUNCTION(this);
-    NS_LOG_FUNCTION(this);
 
     auto rntiIt = m_rlcAttached.find(lcinfo.rnti);
     NS_ASSERT_MSG(rntiIt != m_rlcAttached.end(), "RNTI not found");
@@ -1517,33 +1536,26 @@ NrGnbMac::DoAddLc(NrGnbCmacSapProvider::LcInfo lcinfo, NrMacSapUser* msu)
         NS_LOG_ERROR("LC already exists");
     }
 
-    // CCCH (LCID 0) is pre-configured
-    // see FF LTE MAC Scheduler
-    // Interface Specification v1.11,
-    // 4.3.4 logicalChannelConfigListElement
-    if (lcinfo.lcId != 0)
-    {
-        struct NrMacCschedSapProvider::CschedLcConfigReqParameters params;
-        params.m_rnti = lcinfo.rnti;
-        params.m_reconfigureFlag = false;
+    struct NrMacCschedSapProvider::CschedLcConfigReqParameters params{};
+    params.m_rnti = lcinfo.rnti;
+    params.m_reconfigureFlag = false;
 
-        struct nr::LogicalChannelConfigListElement_s lccle;
-        lccle.m_logicalChannelIdentity = lcinfo.lcId;
-        lccle.m_logicalChannelGroup = lcinfo.lcGroup;
-        lccle.m_direction = nr::LogicalChannelConfigListElement_s::DIR_BOTH;
-        lccle.m_fiveQi = lcinfo.fiveQi;
-        lccle.m_eRabMaximulBitrateUl = lcinfo.mbrUl;
-        lccle.m_eRabMaximulBitrateDl = lcinfo.mbrDl;
-        lccle.m_eRabGuaranteedBitrateUl = lcinfo.gbrUl;
-        lccle.m_eRabGuaranteedBitrateDl = lcinfo.gbrDl;
+    struct nr::LogicalChannelConfigListElement_s lccle{};
+    lccle.m_logicalChannelIdentity = lcinfo.lcId;
+    lccle.m_logicalChannelGroup = lcinfo.lcGroup;
+    lccle.m_direction = nr::LogicalChannelConfigListElement_s::DIR_BOTH;
+    lccle.m_fiveQi = lcinfo.fiveQi;
+    lccle.m_eRabMaximulBitrateUl = lcinfo.mbrUl;
+    lccle.m_eRabMaximulBitrateDl = lcinfo.mbrDl;
+    lccle.m_eRabGuaranteedBitrateUl = lcinfo.gbrUl;
+    lccle.m_eRabGuaranteedBitrateDl = lcinfo.gbrDl;
 
-        lccle.m_qosBearerType = static_cast<nr::LogicalChannelConfigListElement_s::QosBearerType_e>(
-            lcinfo.resourceType);
+    lccle.m_qosBearerType =
+        static_cast<nr::LogicalChannelConfigListElement_s::QosBearerType_e>(lcinfo.resourceType);
 
-        params.m_logicalChannelConfigList.push_back(lccle);
+    params.m_logicalChannelConfigList.push_back(lccle);
 
-        m_macCschedSapProvider->CschedLcConfigReq(params);
-    }
+    m_macCschedSapProvider->CschedLcConfigReq(params);
 }
 
 void
